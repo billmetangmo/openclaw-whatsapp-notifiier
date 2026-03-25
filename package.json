@@ -1,0 +1,11 @@
+{
+  "name": "whatsapp-notifier",
+  "version": "1.0.0",
+  "description": "receive whatsapp notification and publish it",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "author": "",
+  "license": "ISC"
+}
