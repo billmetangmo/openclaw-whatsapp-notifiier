@@ -1,4 +1,7 @@
-const SSE_URL = process.env.SSE_URL ?? "https://ntfy.mongulu.cm/wa/sse";
+const SSE_URL = process.env.SSE_URL?.trim();
+if (!SSE_URL) {
+  throw new Error("SSE_URL env var is required.");
+}
 const MAX_BACKOFF_MS = 30_000;
 
 const OPENCLAW_BASE_URL =
