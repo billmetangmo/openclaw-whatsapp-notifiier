@@ -9,11 +9,7 @@
   },
   "author": "",
   "license": "ISC",
-  "dependencies": {
-    "@hapi/boom": "^10.0.1",
-    "@whiskeysockets/baileys": "^7.0.0-rc.9",
-    "qrcode-terminal": "^0.12.0"
-  },
+  "dependencies": {},
   "devDependencies": {
     "tsx": "^4.20.6"
   }

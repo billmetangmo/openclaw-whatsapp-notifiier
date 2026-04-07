@@ -1,22 +1,16 @@
-import { Boom } from "@hapi/boom";
-import makeWASocket, {
-  Browsers,
-  DisconnectReason,
-  WASocket,
-  fetchLatestWaWebVersion,
-  useMultiFileAuthState,
-} from "@whiskeysockets/baileys";
-import qrcode from "qrcode-terminal";
-
 const SSE_URL = process.env.SSE_URL ?? "https://ntfy.mongulu.cm/wa/sse";
-const AUTH_DIR = process.env.WA_AUTH_DIR ?? "./auth_info_baileys";
 const MAX_BACKOFF_MS = 30_000;
-const TARGET_JID = resolveTargetJid(process.env.WA_TARGET_NUMBER);
-const PAIRING_NUMBER = process.env.WA_PAIRING_NUMBER?.replace(/[^\d]/g, "");
 
-let socket: WASocket | null = null;
-let socketPromise: Promise<WASocket> | null = null;
-let loggedOut = false;
+const OPENCLAW_BASE_URL =
+  process.env.OPENCLAW_BASE_URL?.replace(/\/$/, "") ?? "http://127.0.0.1:18789";
+const OPENCLAW_TOOLS_INVOKE_URL = `${OPENCLAW_BASE_URL}/tools/invoke`;
+const OPENCLAW_CHANNEL = process.env.OPENCLAW_CHANNEL ?? "whatsapp";
+const OPENCLAW_ACCOUNT = process.env.OPENCLAW_ACCOUNT;
+const OPENCLAW_API_TOKEN = process.env.OPENCLAW_API_TOKEN;
+
+const DEFAULT_TARGET = process.env.WA_TARGET_NUMBER
+  ? resolveWhatsAppTarget(process.env.WA_TARGET_NUMBER)
+  : null;
 
 // Keeps message delivery ordered even if incoming SSE bursts.
 let sendQueue = Promise.resolve();
@@ -26,15 +20,15 @@ const wait = (ms: number) =>
     setTimeout(resolve, ms);
   });
 
-function resolveTargetJid(input: string | undefined): string {
+function resolveWhatsAppTarget(input: string | undefined): string {
   if (!input || !input.trim()) {
-    throw new Error(
-      "Missing WA_TARGET_NUMBER. Example: WA_TARGET_NUMBER=237612345678 or WA_TARGET_NUMBER=237612345678@s.whatsapp.net"
-    );
+    throw new Error("Target number is missing.");
   }
 
   const value = input.trim();
-  if (value.endsWith("@s.whatsapp.net")) {
+
+  // Group/JID style targets are accepted as-is.
+  if (value.includes("@")) {
     return value;
   }
 
@@ -43,13 +37,29 @@ function resolveTargetJid(input: string | undefined): string {
     throw new Error("WA_TARGET_NUMBER is invalid. It must contain digits.");
   }
 
-  return `${digits}@s.whatsapp.net`;
+  if (value.startsWith("+")) {
+    return `+${digits}`;
+  }
+
+  return `+${digits}`;
+}
+
+function resolveTargetFromTitle(title: unknown): string | null {
+  if (typeof title !== "string" || !title.trim()) {
+    return null;
+  }
+
+  try {
+    return resolveWhatsAppTarget(title);
+  } catch {
+    return null;
+  }
 }
 
 function formatForwardMessage(raw: string): string {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const fields = [parsed.message, parsed.text, parsed.body, parsed.title];
+    const fields = [parsed.message, parsed.text, parsed.body];
 
     for (const field of fields) {
       if (typeof field === "string" && field.trim()) {
@@ -61,6 +71,20 @@ function formatForwardMessage(raw: string): string {
   } catch {
     return raw;
   }
+}
+
+function resolveEventTarget(raw: string): string | null {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const titleTarget = resolveTargetFromTitle(parsed.title);
+    if (titleTarget) {
+      return titleTarget;
+    }
+  } catch {
+    // Not JSON, fall back to default target if configured.
+  }
+
+  return DEFAULT_TARGET;
 }
 
 function shouldSkipEvent(raw: string): boolean {
@@ -93,119 +117,58 @@ function shouldSkipEvent(raw: string): boolean {
   return false;
 }
 
-async function initSocket(): Promise<WASocket> {
-  if (loggedOut) {
-    throw new Error("WhatsApp session is logged out. Delete auth folder and re-authenticate.");
-  }
-
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestWaWebVersion();
-  console.log(`Using WA Web version: ${version.join(".")}`);
-
-  const nextSocket = makeWASocket({
-    auth: state,
-    version,
-    browser: Browsers.macOS("Desktop"),
-    printQRInTerminal: true,
-  });
-
-  nextSocket.ev.on("creds.update", saveCreds);
-
-  return await new Promise<WASocket>((resolve, reject) => {
-    let opened = false;
-    let pairingCodeRequested = false;
-
-    nextSocket.ev.on("connection.update", (update) => {
-      if (update.qr) {
-        console.log("Scan this QR with WhatsApp > Linked devices:");
-        qrcode.generate(update.qr, { small: true });
-        console.log(`QR raw token: ${update.qr}`);
-        console.log(
-          `QR URL: https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(update.qr)}`
-        );
-      }
-
-      const isRegistered = Boolean(nextSocket.authState.creds.registered);
-      if (!isRegistered && PAIRING_NUMBER && !pairingCodeRequested) {
-        pairingCodeRequested = true;
-        void nextSocket
-          .requestPairingCode(PAIRING_NUMBER)
-          .then((code) => {
-            console.log(`Pairing code for ${PAIRING_NUMBER}: ${code}`);
-          })
-          .catch((error) => {
-            pairingCodeRequested = false;
-            console.error("Failed to request pairing code:", error);
-          });
-      }
-
-      if (update.connection === "open") {
-        opened = true;
-        console.log("WhatsApp connected.");
-        resolve(nextSocket);
-        return;
-      }
-
-      if (update.connection === "close") {
-        const statusCode = (update.lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
-        const canReconnect = statusCode !== DisconnectReason.loggedOut;
-
-        socket = null;
-        if (!canReconnect) {
-          loggedOut = true;
-        }
-
-        const reason = `WhatsApp connection closed (status: ${statusCode ?? "unknown"})`;
-        if (!opened) {
-          reject(new Error(reason));
-          return;
-        }
-
-        console.error(reason);
-        if (canReconnect) {
-          void ensureSocket();
-        } else {
-          console.error("Session logged out. Remove auth folder and scan QR again.");
-        }
-      }
-    });
-  });
-}
-
-async function ensureSocket(): Promise<WASocket> {
-  if (socket) {
-    return socket;
-  }
-
-  if (!socketPromise) {
-    socketPromise = initSocket()
-      .then((readySocket) => {
-        socket = readySocket;
-        return readySocket;
-      })
-      .finally(() => {
-        socketPromise = null;
-      });
-  }
-
-  return await socketPromise;
-}
-
-async function sendToWhatsApp(text: string): Promise<void> {
+async function sendViaOpenClaw(target: string, text: string): Promise<void> {
   const message = text.trim();
   if (!message) {
     return;
   }
 
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+
+  if (OPENCLAW_API_TOKEN) {
+    headers.Authorization = `Bearer ${OPENCLAW_API_TOKEN}`;
+  }
+
+  const args: Record<string, unknown> = {
+    action: "send",
+    channel: OPENCLAW_CHANNEL,
+    target,
+    message,
+  };
+
+  if (OPENCLAW_ACCOUNT) {
+    args.account = OPENCLAW_ACCOUNT;
+  }
+
+  const response = await fetch(OPENCLAW_TOOLS_INVOKE_URL, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      tool: "message",
+      action: "send",
+      args,
+    }),
+  });
+
+  if (response.ok) {
+    return;
+  }
+
+  const details = (await response.text()).slice(0, 1_000).trim();
+  const suffix = details ? ` - ${details}` : "";
+  throw new Error(`OpenClaw send failed with status ${response.status}${suffix}`);
+}
+
+async function sendToWhatsApp(target: string, text: string): Promise<void> {
   let attempt = 0;
   while (attempt < 3) {
     try {
       attempt += 1;
-      const activeSocket = await ensureSocket();
-      await activeSocket.sendMessage(TARGET_JID, { text: message });
+      await sendViaOpenClaw(target, text);
       return;
     } catch (error) {
-      socket = null;
       if (attempt >= 3) {
         throw error;
       }
@@ -223,12 +186,18 @@ function enqueueForward(rawData: string): void {
   }
 
   const outgoing = formatForwardMessage(rawData);
-  console.log("[SSE] forwarding to WhatsApp:", outgoing);
+  const target = resolveEventTarget(rawData);
+  if (!target) {
+    console.warn("[SSE] skipped: no target number found in ntfy title and no WA_TARGET_NUMBER fallback configured.");
+    return;
+  }
+
+  console.log("[SSE] forwarding via OpenClaw:", { target, channel: OPENCLAW_CHANNEL, outgoing });
 
   sendQueue = sendQueue
-    .then(() => sendToWhatsApp(outgoing))
+    .then(() => sendToWhatsApp(target, outgoing))
     .catch((error: unknown) => {
-      console.error("Failed to forward message to WhatsApp:", error);
+      console.error("Failed to forward message via OpenClaw:", error);
     });
 }
 
@@ -292,24 +261,11 @@ async function runSSEForever(onMessage: (data: string) => void): Promise<void> {
   }
 }
 
-async function ensureSocketForever(): Promise<void> {
-  let backoffMs = 1_000;
-  while (!loggedOut) {
-    try {
-      await ensureSocket();
-      return;
-    } catch (error) {
-      console.error("Failed to initialize WhatsApp socket:", error);
-      console.error(`Retrying WhatsApp connection in ${Math.round(backoffMs / 1000)}s...`);
-      await wait(backoffMs);
-      backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
-    }
-  }
-}
-
 async function main() {
-  console.log(`Forward target: ${TARGET_JID}`);
-  void ensureSocketForever();
+  console.log(
+    `Forward target mode: dynamic from ntfy title${DEFAULT_TARGET ? ` (fallback: ${DEFAULT_TARGET})` : ""}`
+  );
+  console.log(`OpenClaw endpoint: ${OPENCLAW_TOOLS_INVOKE_URL} (channel: ${OPENCLAW_CHANNEL})`);
   await runSSEForever(enqueueForward);
 }
 
